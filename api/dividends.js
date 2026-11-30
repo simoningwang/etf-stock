@@ -84,11 +84,18 @@ async function fetchTwseUpcoming() {
     const data = await res.json();
     if (!data || !Array.isArray(data.data)) return map;
 
+    const fields = Array.isArray(data.fields) ? data.fields : [];
+    const idxDate = fields.findIndex((f) => f.includes('日期'));
+    const idxCode = fields.findIndex((f) => f.includes('代號'));
+    const idxCash = fields.findIndex((f) => f.includes('現金股利'));
+
     for (const row of data.data) {
-      // TWT48U 欄位：[0]除權息日期, [1]股票代號, [2]名稱, ..., [7]現金股利
-      const exDate = parseRocDate(row[0]);
-      const code = typeof row[1] === 'string' ? row[1].trim() : '';
-      const rawCash = typeof row[7] === 'string' ? row[7].replace(/,/g, '') : row[7];
+      const exDate = parseRocDate(row[idxDate >= 0 ? idxDate : 0]);
+      const code = typeof row[idxCode >= 0 ? idxCode : 1] === 'string'
+        ? row[idxCode >= 0 ? idxCode : 1].trim()
+        : '';
+      const rawCell = row[idxCash >= 0 ? idxCash : 7];
+      const rawCash = typeof rawCell === 'string' ? rawCell.replace(/,/g, '') : rawCell;
       const amount = parseFloat(rawCash);
       if (!exDate || !code || !Number.isFinite(amount) || amount <= 0) continue;
 
@@ -98,11 +105,65 @@ async function fetchTwseUpcoming() {
         payDate: addDays(exDate, 25),
         isEstimatedPayDate: true,
         amount: Number(amount.toFixed(4)),
-        source: 'TWSE'
+        source: 'TWSE-TWT48U'
       });
     }
   } catch (_) {
     // ignore TWSE timeout/errors
+  }
+  return map;
+}
+
+async function fetchTwseEtfDiv(todayStr) {
+  const map = {};
+  try {
+    // 查詢前後 6 個月內的官方 ETF 收益分配公告（含確切發放日）
+    const now = new Date(`${todayStr}T00:00:00Z`);
+    const start = new Date(now);
+    start.setUTCMonth(start.getUTCMonth() - 3);
+    const end = new Date(now);
+    end.setUTCMonth(end.getUTCMonth() + 3);
+    const fmt = (d) => d.toISOString().slice(0, 10).replace(/-/g, '');
+    const url = `https://www.twse.com.tw/rwd/zh/ETF/etfDiv?startDate=${fmt(start)}&endDate=${fmt(end)}&response=json`;
+
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; ETFStockTracker/1.0)',
+        'Accept': 'application/json'
+      },
+      signal: AbortSignal.timeout(5500)
+    });
+    if (!res.ok) return map;
+    const data = await res.json();
+    if (!data || !Array.isArray(data.data)) return map;
+
+    const fields = Array.isArray(data.fields) ? data.fields : [];
+    const idxCode = fields.findIndex((f) => f.includes('代號'));
+    const idxEx = fields.findIndex((f) => f.includes('除息'));
+    const idxPay = fields.findIndex((f) => f.includes('發放'));
+    const idxAmt = fields.findIndex((f) => f.includes('金額'));
+
+    for (const row of data.data) {
+      const code = typeof row[idxCode >= 0 ? idxCode : 0] === 'string'
+        ? row[idxCode >= 0 ? idxCode : 0].trim()
+        : '';
+      const exDate = parseRocDate(row[idxEx >= 0 ? idxEx : 2]);
+      const officialPay = parseRocDate(row[idxPay >= 0 ? idxPay : 3]);
+      const rawAmt = row[idxAmt >= 0 ? idxAmt : 4];
+      const amount = parseFloat(typeof rawAmt === 'string' ? rawAmt.replace(/,/g, '') : rawAmt);
+      if (!code || !exDate || !Number.isFinite(amount) || amount <= 0) continue;
+
+      if (!map[code]) map[code] = [];
+      map[code].push({
+        exDate,
+        payDate: officialPay || addDays(exDate, 25),
+        isEstimatedPayDate: !officialPay,
+        amount: Number(amount.toFixed(4)),
+        source: 'TWSE-ETF'
+      });
+    }
+  } catch (_) {
+    // ignore TWSE etfDiv errors
   }
   return map;
 }
@@ -162,7 +223,11 @@ function buildEstimatedNextDividend(merged, todayStr) {
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-  res.setHeader('Cache-Control', 's-maxage=3600, stale-while-revalidate=7200');
+  if (req.query?.t) {
+    res.setHeader('Cache-Control', 'no-store');
+  } else {
+    res.setHeader('Cache-Control', 's-maxage=900, stale-while-revalidate=1800');
+  }
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
@@ -176,13 +241,15 @@ export default async function handler(req, res) {
         .filter((c) => /^\d{4,6}[A-Z]?$/.test(c))
     : DEFAULT_CODES;
 
-  const [twseUpcoming, ...yahooLists] = await Promise.all([
+  const now = new Date();
+  const todayStr = toTaipeiDateStr(Math.floor(now.getTime() / 1000));
+
+  const [twseUpcoming, twseEtfDiv, ...yahooLists] = await Promise.all([
     fetchTwseUpcoming(),
+    fetchTwseEtfDiv(todayStr),
     ...codes.map((c) => fetchYahooDividends(c))
   ]);
 
-  const now = new Date();
-  const todayStr = toTaipeiDateStr(Math.floor(now.getTime() / 1000));
   const oneYearAgo = new Date(now);
   oneYearAgo.setFullYear(oneYearAgo.getFullYear() - 1);
   const oneYearAgoStr = oneYearAgo.toISOString().slice(0, 10);
@@ -194,6 +261,9 @@ export default async function handler(req, res) {
       mergedMap[item.exDate] = item;
     }
     for (const item of twseUpcoming[code] || []) {
+      mergedMap[item.exDate] = item;
+    }
+    for (const item of twseEtfDiv[code] || []) {
       mergedMap[item.exDate] = item;
     }
 

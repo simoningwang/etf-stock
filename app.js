@@ -3,7 +3,7 @@
  */
 (function () {
   const STORAGE_KEY = 'etf_stock_transactions_v1';
-  const TODAY_STR = new Date().toISOString().slice(0, 10);
+  const TODAY_STR = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
 
   let state = {
     activeTab: 'dashboard',
@@ -29,11 +29,12 @@
     const codes = window.ETF_CATALOG.map((e) => e.code).join(',');
     let gotAnyLive = false;
 
+    const cacheBust = manual ? `&t=${Date.now()}` : '';
     const [quoteRes, divRes] = await Promise.allSettled([
       fetch(`./api/etf?codes=${encodeURIComponent(codes)}`, {
         signal: AbortSignal.timeout(6500)
       }),
-      fetch(`./api/dividends?codes=${encodeURIComponent(codes)}`, {
+      fetch(`./api/dividends?codes=${encodeURIComponent(codes)}${cacheBust}`, {
         signal: AbortSignal.timeout(8000)
       })
     ]);
